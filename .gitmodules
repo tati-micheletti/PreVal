@@ -22,3 +22,9 @@
 [submodule "modules/birdsNN_Global"]
 	path = modules/birdsNN_Global
 	url = https://github.com/tati-micheletti/birdsNN_Global
+[submodule "modules/preValNN"]
+	path = modules/preValNN
+	url = https://github.com/tati-micheletti/preValNN.git
+[submodule "modules/preValNN_Global"]
+	path = modules/preValNN_Global
+	url = https://github.com/tati-micheletti/preValNN_Global.git
