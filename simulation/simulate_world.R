@@ -46,7 +46,19 @@ defaultWorldParams <- function() list(
   routeFromCov = 0,
   # CHANGED 2026-11-18 (plan section 9v): flipSd = sd (log scale, pooled over the data) of the FLIP contribution to eta, set directly instead of through its share of etaSd^2. NA = off (the world is unchanged). The other
   # families keep their shares, so a world with flipSd differs from the same world without it ONLY in the size of the flip contribution (the stage-1v flip share 0.30 at etaSd 0.30 corresponds to flipSd 0.16, 0.60 to 0.23).
-  flipSd = NA_real_
+  flipSd = NA_real_,
+  # CHANGED 2026-12-12 (plan section 11; Tati: "adapt simulate_world.R to have processes as the AHMbook says"): STATE and OBSERVATION processes, all OFF by default (with the defaults below the world is bit-identical to the one without them).
+  # Structure mirrors AHMbook's N-mixture simulators (state process, then observation process): `simNmix` (static, Poisson / negative binomial abundance, binomial detection) and `simDM0` / `simDM`
+  # (dynamic: apparent survival, Binomial(N_t, phi), plus recruitment, Poisson; first year Poisson(lambda)). The target abundance lambda[i, t] is the existing mu (covariates, route, year, drift, walk).
+  #   obsProcess    TRUE: the recorded count is Binomial(N, p) with p = plogis(qlogis(detProb) + detection-covariate effects); the old negative-binomial count becomes the abundance N (static, = simNmix with a
+  #                 negative-binomial N) unless stateProcess is TRUE. FALSE (default): the old count, unchanged.
+  #   stateProcess  TRUE: N[i, t] = Binomial(N[i, t-k], phi^k) + recruits, recruits ~ Poisson((1 - phi^k) * lambda[i, t]) (k = years since the route's previous SURVEYED year; for k = 1 this is simDM0 with
+  #                 gamma = (1 - phi) * lambda, so the stationary mean is lambda). The first surveyed year of a route is a draw from lambda. Choice made by the assistant on Tati's delegation: she must confirm it.
+  #   statePhi      apparent survival per year (memory of a route's abundance decays as phi^k); recruitTheta Inf = Poisson recruits, finite = negative-binomial recruits (size) and first-year N.
+  #   detProb       mean detection probability; nDet detection covariates (family "detection", observed, in the table) shift qlogis(p) with total sd detSd (logit scale); they never enter lambda.
+  #   nCrazy        number of "crazy" covariates: no effect anywhere, but strongly autocorrelated in space (crazyRangeKm) and over the years (AR(1) per route, crazyRho).
+  # The truth (N, p, lambda, detection effects, parameters) is returned as `truth` and as attribute "truth" of the table (only when one of the processes or nCrazy/nDet is on).
+  stateProcess = FALSE, statePhi = 0.6, recruitTheta = Inf, obsProcess = FALSE, detProb = 0.9, detSd = 0.5, nDet = 0L, nCrazy = 0L, crazyRho = 0.9, crazyRangeKm = 400
 )
 
 # CHANGED 2026-11-05: the calibrated birds-type realism anchor (parameter set found in simulation/sim_calibrate_anchor.R, section 9 of the analysis plan); defaultWorldParams() stays the generic world of the unit tests.
@@ -76,6 +88,8 @@ simulateWorld <- function(params = list()) {
   P <- utils::modifyList(defaultWorldParams(), params)
   stopifnot(P$flipMode %in% c("random", "regime"), P$regimeLength >= 1, P$flipStrength >= 0, P$flipStrength <= 1, P$flipProb >= 0, P$flipProb <= 1, P$yearShare >= 0, P$yearShare < 1, all(P$shares >= 0),
             P$routeDist %in% c("lognormal", "beta"), P$routeDrift >= 0, P$routeDriftRho >= 0, P$routeDriftRho < 1, P$routeWalkSd >= 0, P$noiseScale > 0, P$noiseScale <= 1, P$surveyRho >= 0, P$surveyRho < 1, P$routeFromCov >= 0, P$routeFromCov < 1, all(P$routeBeta > 0), all(c("a", "b") %in% names(P$routeBeta)))
+  stopifnot(is.logical(P$stateProcess), is.logical(P$obsProcess), P$statePhi >= 0, P$statePhi < 1, P$recruitTheta > 0, P$detProb > 0, P$detProb <= 1, P$detSd >= 0, P$nDet >= 0, P$nCrazy >= 0, P$crazyRho >= 0, P$crazyRho < 1, P$crazyRangeKm > 0,
+            !(P$stateProcess || P$obsProcess) || P$noiseScale == 1)      # CHANGED 2026-12-12 (plan section 11): checks of the new options (noiseScale is a device of the old count and is not combined with the processes)
   shr <- P$shares; if (identical(P$routeDist, "beta")) shr[["route"]] <- 0      # CHANGED 2026-11-05: lighter-tailed route effect: no route share, the route multiplier is Beta (see defaultWorldParams)
   sh <- shr / sum(shr); V <- P$etaSd^2; yrs <- as.integer(P$years); nY <- length(yrs); sd0 <- P$seed * 1000L
   # --- routes and surveys
@@ -90,20 +104,25 @@ simulateWorld <- function(params = list()) {
   rt <- rt[route %in% tab$route]; rt[, ri := seq_len(.N)]; tab[rt, on = "route", `:=`(ri = i.ri, x = i.x, y = i.y)]
   data.table::setorder(tab, route, year); n <- nrow(tab); yi <- match(tab$year, yrs); u01 <- (yi - 1) / max(1, nY - 1); u <- 2 * u01 - 1
   # --- covariates
-  fam <- rep(c("stable", "drift", "flip", "noise"), c(P$nStable, P$nDrift, P$nFlip, P$nNoise)); p <- length(fam)
-  Z <- matrix(0, n, p); trendSign <- rep(1, p); statL <- vector("list", P$nStable + P$nDrift + P$nFlip + P$nNoise)      # statL (2026-11-16): route-level static part of each covariate, kept for routeFromCov
+  fam <- rep(c("stable", "drift", "flip", "noise", "crazy", "detection"), c(P$nStable, P$nDrift, P$nFlip, P$nNoise, P$nCrazy, P$nDet)); p <- length(fam)      # CHANGED 2026-12-12 (plan section 11): families "crazy" and "detection" (both counts 0 by default)
+  Z <- matrix(0, n, p); trendSign <- rep(1, p); statL <- vector("list", p)      # statL (2026-11-16): route-level static part of each covariate, kept for routeFromCov
   for (j in seq_len(p)) {
-    s <- P$staticShare[[fam[j]]]; yw <- P$yearShare * (1 - s); ew <- max(0, 1 - s - yw)
+    s <- if (fam[j] %in% names(P$staticShare)) P$staticShare[[fam[j]]] else P$staticShare[["noise"]]; yw <- P$yearShare * (1 - s); ew <- max(0, 1 - s - yw)      # CHANGED 2026-12-12: crazy / detection covariates are built like noise covariates (then crazy ones are replaced below)
     stat <- .seeded(sd0 + 100L + j, sqrt(P$routeSpatialShare) * .field(rt$x, rt$y, ell, sd0 + 100L + j) + sqrt(1 - P$routeSpatialShare) * stats::rnorm(nrow(rt)))
     statL[[j]] <- stat; g <- .seeded(sd0 + 400L + j, stats::rnorm(nY)); e <- .seeded(sd0 + 700L + j, stats::rnorm(n))
     z <- .std(sqrt(s) * .std(stat)[tab$ri] + sqrt(yw) * .std(g)[yi] + sqrt(ew) * e)
+    if (fam[j] == "crazy") {      # CHANGED 2026-12-12 (plan section 11): "crazy" covariate = large-scale spatial field (range crazyRangeKm) + AR(1) path per route (rho crazyRho); no effect anywhere; own seeded streams
+      sc <- .seeded(sd0 + 8000L + j, .field(rt$x, rt$y, P$crazyRangeKm * 1000, sd0 + 8000L + j))
+      ar <- .seeded(sd0 + 8300L + j, { zz <- matrix(stats::rnorm(nrow(rt) * nY), nrow(rt), nY); d <- zz; for (t in seq_len(nY)[-1]) d[, t] <- P$crazyRho * d[, t - 1] + sqrt(1 - P$crazyRho^2) * zz[, t]; d })
+      z <- .std(sqrt(0.5) * .std(sc)[tab$ri] + sqrt(0.5) * .std(ar[cbind(tab$ri, yi)]))
+    }
     if (P$trend != 0 && fam[j] %in% P$trendFamilies) { trendSign[j] <- .seeded(sd0 + 1000L + j, sample(c(-1, 1), 1L)); z <- z + P$trend * (u01 - 0.5) * trendSign[j] }
     Z[, j] <- z
   }
   # --- effects: coefficient sizes, signs, yearly flip signs
   coefs <- numeric(p); rk <- integer(p)
   for (f in unique(fam)) { ix <- which(fam == f); rk[ix] <- seq_along(ix)
-    coefs[ix] <- .seeded(sd0 + 2000L + match(f, c("stable", "drift", "flip", "noise")), sample(c(-1, 1), length(ix), TRUE) * exp(-P$decay * (seq_along(ix) - 1)) * stats::runif(length(ix), 0.8, 1.2)) }
+    coefs[ix] <- .seeded(sd0 + 2000L + match(f, c("stable", "drift", "flip", "noise", "crazy", "detection")), sample(c(-1, 1), length(ix), TRUE) * exp(-P$decay * (seq_along(ix) - 1)) * stats::runif(length(ix), 0.8, 1.2)) }
   flipIx <- which(fam == "flip")
   S <- matrix(1, length(flipIx), nY)                                      # yearly sign of each flipping covariate
   if (length(flipIx)) .seeded(sd0 + 3000L, {
@@ -140,8 +159,22 @@ simulateWorld <- function(params = list()) {
     wm[cbind(tab$ri, yi)]
   } else rep(0, n)
   eta <- cs$stable$v + cs$drift$v + cs$flip$v + route + yEff + routeDriftV + routeWalkV
-  b0 <- log(P$meanCount) - log(mean(exp(eta))); mu <- exp(b0 + eta)
+  # CHANGED 2026-12-12 (plan section 11): detection probability of every row (before the intercept, which is calibrated so that the mean RECORDED count is meanCount); constant detProb unless detection covariates exist
+  detIx <- which(fam == "detection"); detB <- numeric(p)
+  if (P$obsProcess && length(detIx) && P$detSd > 0) { detB[detIx] <- .seeded(sd0 + 8500L, sample(c(-1, 1), length(detIx), TRUE) * exp(-P$decay * (seq_along(detIx) - 1)) * stats::runif(length(detIx), 0.8, 1.2))
+    dsd <- stats::sd(as.vector(Z[, detIx, drop = FALSE] %*% detB[detIx])); detB <- detB * if (dsd > 0) P$detSd / dsd else 0 }
+  pDet <- if (P$obsProcess) stats::plogis(stats::qlogis(P$detProb) + as.vector(Z %*% detB)) else rep(1, n)
+  b0 <- log(P$meanCount) - log(mean(exp(eta) * pDet)); mu <- exp(b0 + eta)      # CHANGED 2026-12-12: pDet is 1 unless obsProcess, so this is the old line when the process is off
   cnt <- .seeded(sd0 + 6000L, stats::rnbinom(n, mu = mu, size = P$theta))
+  Nst <- NULL
+  if (P$stateProcess) {      # CHANGED 2026-12-12 (plan section 11): dynamic abundance (survival + recruitment, mirrors AHMbook simDM0); own seeded stream; replaces the static negative-binomial draw above
+    ro <- seq_len(n); kk <- ave(ro, tab$ri, FUN = seq_along); gap <- c(NA_integer_, diff(tab$year)); Nst <- numeric(n)
+    draw <- function(m) if (is.finite(P$recruitTheta)) stats::rnbinom(length(m), mu = m, size = P$recruitTheta) else stats::rpois(length(m), m)
+    .seeded(sd0 + 9000L, { for (k in seq_len(max(kk))) { ix <- which(kk == k)
+      if (k == 1L) Nst[ix] <- draw(mu[ix]) else { ph <- P$statePhi^gap[ix]; Nst[ix] <- stats::rbinom(length(ix), as.integer(Nst[ix - 1L]), ph) + draw((1 - ph) * mu[ix]) } } })
+    cnt <- Nst
+  } else if (P$obsProcess) Nst <- cnt      # static abundance (simNmix structure): the old negative-binomial draw is the abundance
+  if (P$obsProcess) cnt <- .seeded(sd0 + 9100L, stats::rbinom(n, as.integer(Nst), pDet))      # observation process: the recorded count is a binomial thinning of the abundance
   if (P$noiseScale < 1) cnt <- pmax(0, round(mu + P$noiseScale * (cnt - mu)))      # CHANGED 2026-11-15: less count noise than negative binomial (see noiseScale)
   # --- table in the engine's format: neutral names, shuffled column order
   ord <- .seeded(sd0 + 7000L, sample(p))                                  # position j of the family order gets the neutral name sim_cov_<ord[j]>
@@ -149,12 +182,18 @@ simulateWorld <- function(params = list()) {
   final <- data.table::data.table(SITE_ID = tab$route, year = as.integer(tab$year), Reviere = as.numeric(cnt), x = tab$x, y = tab$y)
   Zs <- data.table::as.data.table(Z[, order(ord), drop = FALSE]); final <- cbind(final, Zs)
   famTab <- data.table::data.table(covariate = sprintf("sim_cov_%03d", ord), family = fam, rankInFamily = rk)
-  scl <- c(stable = cs$stable$k, drift = cs$drift$k, flip = cs$flip$k, noise = 0)
+  scl <- c(stable = cs$stable$k, drift = cs$drift$k, flip = cs$flip$k, noise = 0, crazy = 0, detection = 0)      # CHANGED 2026-12-12: crazy and detection covariates have no effect on lambda
   famTab[, coefficient := coefs * scl[fam]]
   trueBeta <- B * scl[fam]; dimnames(trueBeta) <- list(famTab$covariate, yrs)
-  list(table = final[], params = P, covariates = famTab[], trueBeta = trueBeta, flipSigns = `dimnames<-`(S, list(famTab$covariate[flipIx], yrs)),
+  res <- list(table = final[], params = P, covariates = famTab[], trueBeta = trueBeta, flipSigns = `dimnames<-`(S, list(famTab$covariate[flipIx], yrs)),
        contributions = data.table::data.table(SITE_ID = tab$route, year = tab$year, stable = cs$stable$v, drift = cs$drift$v, flip = cs$flip$v, route = route, year_effect = yEff, route_drift = routeDriftV, route_walk = routeWalkV, eta = eta, mu = mu),
        intercept = b0)
+  if (P$stateProcess || P$obsProcess || P$nCrazy > 0 || P$nDet > 0) {      # CHANGED 2026-12-12 (plan section 11): the truth behind the recorded counts, for scoring models against known answers
+    res$truth <- list(rows = data.table::data.table(SITE_ID = tab$route, year = as.integer(tab$year), N = if (is.null(Nst)) NA_real_ else Nst, p = pDet, lambda = mu, count = as.numeric(cnt)),
+                      detectionEffects = stats::setNames(detB[detIx], famTab$covariate[detIx]), trueBeta = trueBeta, covariates = famTab[], stateProcess = P$stateProcess, obsProcess = P$obsProcess, statePhi = P$statePhi, detProb = P$detProb, params = P)
+    attr(res$table, "truth") <- res$truth
+  }
+  res
 }
 
 # what the world really contains (used by the tests and logged by the smoke run)
@@ -176,7 +215,7 @@ writeWorld <- function(w, dir, name) {
 # engine's own ranking (importance in the training years) does not do when the sign changes from year to year. Used only by the oracle arm of the simulation.
 oracleRanking <- function(w) {
   pk <- apply(abs(w$trueBeta), 1, max); ct <- w$covariates[match(rownames(w$trueBeta), covariate)]
-  key <- ifelse(ct$family == "noise", -stats::runif(nrow(ct)) * 1e-6, pk)
+  key <- ifelse(ct$family %in% c("noise", "crazy", "detection"), -stats::runif(nrow(ct)) * 1e-6, pk)      # CHANGED 2026-12-12 (plan section 11): crazy and detection covariates rank like noise
   o <- order(-key); r <- data.table::data.table(Feature = ct$covariate[o], group = ct$covariate[o], Importance = key[o], ImportanceSD = 0, marginalAssoc = NA_real_)
   r[, rank := seq_len(.N)]; r[]
 }
@@ -192,15 +231,15 @@ oracleRanking <- function(w) {
 ladderRanking <- function(w, order = c("flippersFirst", "flippersLast", "random", "oracle", "oracleSwap"), seed = 1L) {
   order <- match.arg(order); pk <- apply(abs(w$trueBeta), 1, max); ct <- w$covariates[match(rownames(w$trueBeta), covariate)]
   if (order %in% c("oracle", "oracleSwap")) {
-    key <- ifelse(ct$family == "noise", -.seeded(seed, stats::runif(nrow(ct))) * 1e-6, pk); o <- base::order(-key); feat <- ct$covariate[o]
+    key <- ifelse(ct$family %in% c("noise", "crazy", "detection"), -.seeded(seed, stats::runif(nrow(ct))) * 1e-6, pk); o <- base::order(-key); feat <- ct$covariate[o]      # CHANGED 2026-12-12 (plan section 11): crazy and detection covariates rank like noise
     if (order == "oracleSwap") {
       fl <- ct[family == "flip"][base::order(rankInFamily)]$covariate; st <- ct[family == "stable"][base::order(rankInFamily)]$covariate; k <- min(length(fl), length(st))
       mp <- c(stats::setNames(st[seq_len(k)], fl[seq_len(k)]), stats::setNames(fl[seq_len(k)], st[seq_len(k)])); hit <- feat %in% names(mp); feat[hit] <- unname(mp[feat[hit]])
     }
     r <- data.table::data.table(Feature = feat, group = feat, Importance = key[o], ImportanceSD = 0, marginalAssoc = NA_real_); r[, rank := seq_len(.N)]; return(r[])
   }
-  tier <- switch(order, flippersFirst = c(flip = 3, stable = 2, drift = 2, noise = 0)[ct$family], flippersLast = c(flip = 2, stable = 3, drift = 3, noise = 0)[ct$family], random = rep(0, nrow(ct)))
-  key <- if (order == "random") -.seeded(seed, stats::runif(nrow(ct))) else as.numeric(tier) * 1000 + ifelse(ct$family == "noise", -.seeded(seed, stats::runif(nrow(ct))) * 1e-3, pk)
+  tier <- switch(order, flippersFirst = c(flip = 3, stable = 2, drift = 2, noise = 0, crazy = 0, detection = 0)[ct$family], flippersLast = c(flip = 2, stable = 3, drift = 3, noise = 0, crazy = 0, detection = 0)[ct$family], random = rep(0, nrow(ct)))      # CHANGED 2026-12-12 (plan section 11): new families rank like noise
+  key <- if (order == "random") -.seeded(seed, stats::runif(nrow(ct))) else as.numeric(tier) * 1000 + ifelse(ct$family %in% c("noise", "crazy", "detection"), -.seeded(seed, stats::runif(nrow(ct))) * 1e-3, pk)      # CHANGED 2026-12-12 (plan section 11): crazy and detection covariates rank like noise
   o <- base::order(-key); r <- data.table::data.table(Feature = ct$covariate[o], group = ct$covariate[o], Importance = key[o], ImportanceSD = 0, marginalAssoc = NA_real_)
   r[, rank := seq_len(.N)]; r[]
 }

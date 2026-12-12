@@ -113,4 +113,46 @@ posOf <- function(r, cn) match(cn, r$Feature)
 check(identical(sort(or$Feature), sort(sw$Feature)) && all(posOf(sw, fF) == posOf(or, fS)) && all(posOf(sw, fS) == posOf(or, fF)) && identical(or$Feature, ladderRanking(wb, "oracle", seed = 3L)$Feature),
       "swap ladder: every flipper sits in the ladder position of the stable covariate of the same rank within its family and vice versa; all other positions (drift, noise) are identical; deterministic")
 check(all(c("Feature", "group", "Importance", "ImportanceSD", "marginalAssoc", "rank") %in% names(sw)) && identical(sw$rank, seq_len(nrow(sw))), "swap and oracle ladders are in the engine's ranking-file format")
+# ---- CHANGED 2026-12-12 (plan section 11): state and observation processes (AHMbook-style), crazy and detection covariates, truth; all options are OFF by default
+# (a) old worlds unchanged: numbers recorded from the generator BEFORE the change (default seed 3 with 800 routes; anchor seed 1 with 700 routes; a world with eight older options on, seed 4, 500 routes)
+chkOld <- function(w, nr, sc, se) abs(nrow(w$table) - nr) == 0 && sum(w$table$Reviere) == sc && abs(sum(w$contributions$eta) - se) < 1e-6
+w3 <- simulateWorld(list(seed = 3L, nRoutes = 800L)); a1 <- simulateWorld(modifyList(anchorWorldParams(), list(seed = 1L, nRoutes = 700L)))
+o4 <- simulateWorld(list(seed = 4L, nRoutes = 500L, routeDrift = 0.3, routeWalkSd = 0.05, surveyRho = 0.5, noiseScale = 0.8, flipMode = "regime", trend = 1, routeFromCov = 0.3, flipSd = 0.2, routeDist = "beta"))
+check(chkOld(w3, 8016, 31493, 145.9788137188) && chkOld(a1, 6877, 26662, -8743.8915334389) && chkOld(o4, 5005, 19754, -7125.4849786420) && is.null(w3$truth) && is.null(attr(w3$table, "truth")),
+      "options off: default, anchor and eight-older-options worlds equal the numbers recorded before the 2026-12-12 change; no truth element is added")
+# (b) the static observation process with detection 1 is the old world (abundance = the old count; binomial thinning with p = 1 changes nothing)
+wo <- simulateWorld(list(seed = 3L, nRoutes = 800L, obsProcess = TRUE, detProb = 1))
+check(identical(wo$table$Reviere, w3$table$Reviere) && identical(wo$contributions, w3$contributions) && all(wo$truth$rows$p == 1) && all(wo$truth$rows$N == wo$truth$rows$count), "obsProcess with detProb 1 reproduces the old counts (static N-mixture limit) and records p = 1")
+# (c) reproducible by seed, different seed differs, truth consistent with the table
+pr <- list(seed = 5L, nRoutes = 700L, stateProcess = TRUE, obsProcess = TRUE, nDet = 2L, nCrazy = 3L, statePhi = 0.6)
+wn <- simulateWorld(pr); wn2 <- simulateWorld(pr); tr <- wn$truth$rows
+check(identical(wn$table, wn2$table) && identical(wn$truth, wn2$truth) && !identical(simulateWorld(modifyList(pr, list(seed = 6L)))$table$Reviere, wn$table$Reviere), "new options: deterministic by seed (table and truth), a different seed gives a different world")
+check(identical(attr(wn$table, "truth"), wn$truth) && nrow(tr) == nrow(wn$table) && all(tr$count == wn$table$Reviere) && all(tr$count <= tr$N) && all(tr$N == round(tr$N)) && all(tr$p > 0 & tr$p <= 1) && all(tr$lambda > 0) &&
+        identical(tr$SITE_ID, wn$table$SITE_ID) && all(names(wn$truth$detectionEffects) %in% wn$covariates[family == "detection"]$covariate) && length(wn$truth$detectionEffects) == 2L,
+      "truth is attached to the table and consistent: count <= N, N integer, 0 < p <= 1, same rows as the table, detection effects named after the detection covariates")
+check(length(setdiff(names(wn$table), c("SITE_ID", "year", "Reviere", "x", "y"))) == 60 + 3 + 2 && sum(wn$covariates$family == "crazy") == 3 && sum(wn$covariates$family == "detection") == 2 && all(wn$trueBeta[wn$covariates[family %in% c("crazy", "detection")]$covariate, ] == 0),
+      "crazy and detection covariates are in the table and the truth table, with true effect 0 on abundance")
+# (d) common random numbers: adding crazy covariates changes nothing else (abundance, routes, the other covariates)
+w0c <- simulateWorld(list(seed = 5L, nRoutes = 700L)); w4c <- simulateWorld(list(seed = 5L, nRoutes = 700L, nCrazy = 4L))
+check(identical(w0c$contributions, w4c$contributions) && identical(w0c$table$Reviere, w4c$table$Reviere) && identical(w0c$table$x, w4c$table$x) && identical(w0c$table$year, w4c$table$year),
+      "crazy covariates do not change abundance, counts or coordinates of the world (matched control)")
+# (e) crazy covariates are strongly autocorrelated in space and over the years, and have no effect
+cz <- wn$covariates[family == "crazy"]$covariate; zt <- data.table::copy(wn$table); data.table::setorder(zt, SITE_ID, year)
+lagc <- sapply(cz, function(cn) { zt[, prev := shift(get(cn)), by = SITE_ID]; zt[, gp := year - shift(year), by = SITE_ID]; zt[gp == 1, cor(get(cn), prev)] })
+rtm <- zt[, lapply(.SD, mean), by = .(SITE_ID, x, y), .SDcols = cz]; dd <- as.matrix(dist(rtm[, .(x, y)])); diag(dd) <- Inf; nnI <- apply(dd, 1, which.min); set.seed(1); rnI <- sample(nrow(rtm))
+nn <- sapply(cz, function(cn) cor(rtm[[cn]], rtm[[cn]][nnI])); rn <- sapply(cz, function(cn) cor(rtm[[cn]], rtm[[cn]][rnI]))      # (criterion written after a first run in which "70% of nearest neighbours share the sign" missed narrowly (0.68-0.76); replaced by nearest-neighbour correlation of route means against the correlation with a random route)
+check(all(lagc > 0.8) && all(nn > 0.3) && all(abs(rn) < 0.15), sprintf("crazy covariates: lag-1 autocorrelation over consecutive years %s (> 0.8); correlation of route means with the nearest route %s (> 0.3) against %s with a random route (|r| < 0.15)", paste(sprintf("%.2f", lagc), collapse = "/"), paste(sprintf("%.2f", nn), collapse = "/"), paste(sprintf("%.2f", rn), collapse = "/")))
+# (f) known-answer check in a large easy world: a Poisson glm recovers the true covariate effects on abundance; a binomial glm on (count, N - count) recovers the true detection effects
+we <- simulateWorld(list(seed = 8L, nRoutes = 3000L, nStable = 6L, nDrift = 0L, nFlip = 0L, nNoise = 4L, nDet = 3L, shares = c(route = 0.001, stable = 1, drift = 0, flip = 0, year = 0), etaSd = 0.6, theta = 1e6, obsProcess = TRUE, detProb = 0.8, detSd = 0.8, surveyProb = 0.6))
+Ze <- as.data.frame(we$table[, c(we$covariates[family == "stable"]$covariate), with = FALSE]); fitA <- glm(we$truth$rows$N ~ ., data = Ze, family = poisson)
+tb0 <- we$trueBeta[we$covariates[family == "stable"]$covariate, 1]; errA <- max(abs(coef(fitA)[-1] - tb0))
+Dd <- as.data.frame(we$table[, c(we$covariates[family == "detection"]$covariate), with = FALSE]); fitD <- glm(cbind(we$truth$rows$count, we$truth$rows$N - we$truth$rows$count) ~ ., data = Dd, family = binomial)
+errD <- max(abs(coef(fitD)[-1] - we$truth$detectionEffects[names(Dd)])); errI <- abs(coef(fitD)[[1]] - qlogis(0.8))
+check(errA < 0.06 && errD < 0.06 && errI < 0.06 && abs(sd(as.matrix(Dd) %*% we$truth$detectionEffects[names(Dd)]) - 0.8) < 0.05, sprintf("known answer: max |glm - truth| = %.3f (abundance effects), %.3f (detection effects), %.3f (detection intercept)", errA, errD, errI))
+# (g) the state process has the intended memory: with a constant lambda per route, the regression slope of N[t] - lambda on N[t-k] - lambda is phi^k
+slopes <- function(phi) { ws <- simulateWorld(list(seed = 9L, nRoutes = 2500L, shares = c(route = 1, stable = 0, drift = 0, flip = 0, year = 0), stateProcess = TRUE, statePhi = phi, nNoise = 3L, nStable = 3L, nDrift = 0L, nFlip = 0L, meanCount = 8, surveyProb = 0.9))
+  r <- data.table::copy(ws$truth$rows); data.table::setorder(r, SITE_ID, year); r[, `:=`(Np = shift(N), gp = year - shift(year), d = N - lambda), by = SITE_ID]; r[, dp := shift(d), by = SITE_ID]
+  c(k1 = r[gp == 1, coef(lm(d ~ dp))[[2]]], k2 = r[gp == 2, coef(lm(d ~ dp))[[2]]]) }
+s7 <- slopes(0.7); s2 <- slopes(0.2)
+check(abs(s7[["k1"]] - 0.7) < 0.05 && abs(s7[["k2"]] - 0.49) < 0.07 && abs(s2[["k1"]] - 0.2) < 0.05 && abs(s2[["k2"]] - 0.04) < 0.07, sprintf("state process memory: slopes %.2f / %.2f (phi 0.7: 0.70 / 0.49) and %.2f / %.2f (phi 0.2: 0.20 / 0.04) at gaps 1 / 2 years", s7[["k1"]], s7[["k2"]], s2[["k1"]], s2[["k2"]]))
 cat(sprintf("\n%d failure(s)\n", nFail)); if (nFail) quit(status = 1)

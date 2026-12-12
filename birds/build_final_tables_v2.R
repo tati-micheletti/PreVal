@@ -32,7 +32,8 @@ if (file.exists(agePath)) extra[[length(extra) + 1L]] <- forestAgeFeatures(fread
 cat("values filled (interpolated from neighbouring years; a route missing in every year takes the all-route median):\n")
 print(c(attr(modis, "filled"), attr(tc, "filled"), attr(cs, "filled"), attr(gs, "filled"), unlist(lapply(extra, attr, "filled"))))
 dir.create(file.path("data_birds", "v2"), showWarnings = FALSE)
-for (sp in c("Chloris_chloris", "Dendrocopos_major")) {
+spList <- if (nzchar(Sys.getenv("PREVAL_PREP_SPECIES"))) strsplit(Sys.getenv("PREVAL_PREP_SPECIES"), ",")[[1]] else c("Chloris_chloris", "Dendrocopos_major")   # ADDED 2026-12-09: other species by environment variable (underscore names, e.g. "Picus_viridis"); default unchanged
+for (sp in spList) {
   v1 <- readRDS(file.path("data_birds", sprintf("final_%s.rds", sp)))
   d <- merge(v1, modis, by = c("SITE_ID", "year"), all.x = TRUE, sort = FALSE)
   d <- merge(d, tc, by = c("SITE_ID", "year"), all.x = TRUE, sort = FALSE)
