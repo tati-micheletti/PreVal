@@ -12,17 +12,30 @@ cd "$(dirname "$0")/.."
 MODE="${1:-}"; [ "${MODE}" = "test" ] || [ "${MODE}" = "all" ] || { echo "usage: PREVAL_SPECIES=<species> bash eve/submit_birds.sh test|all"; exit 1; }
 export PREVAL_DATASET=birds
 : "${PREVAL_SPECIES:?set PREVAL_SPECIES, e.g. Chloris_chloris}"
-OUTROOT="${PREVAL_OUT:-/data/birds/PreVal/birds/outputs/refit}"
-FINAL="${PREVAL_FINAL:-/data/birds/PreVal/birds/data}"
+# CHANGED 2026-12-14: defaults point to the folders of the finished runs (outputs/v4, data/v2), and they are EXPORTED so that they reach the jobs through the run-environment file
+OUTROOT="${PREVAL_OUT:-/data/birds/PreVal/birds/outputs/v4}"
+FINAL="${PREVAL_FINAL:-/data/birds/PreVal/birds/data/v2}"
+export PREVAL_OUT="${OUTROOT}" PREVAL_FINAL="${FINAL}"
 TAG=""; [ -n "${PREVAL_TAG:-}" ] && TAG="_${PREVAL_TAG}"
 for f in "${OUTROOT}/${PREVAL_SPECIES}/run${TAG}/experimentPlan.csv" "${OUTROOT}/${PREVAL_SPECIES}/networkSettings.rds" \
          "${OUTROOT}/${PREVAL_SPECIES}/featureTable.csv" "${FINAL}/final_${PREVAL_SPECIES}.rds"; do
   [ -f "$f" ] || { echo "MISSING: $f  (upload the local outputs/birds/${PREVAL_SPECIES} folder and the final table first)"; exit 1; }
 done
 # per-window covariate rankings (made locally on PreVal's training years only; the train tasks stop without them)
-NRANK=$(ls "${OUTROOT}/${PREVAL_SPECIES}/run${TAG}/rankings"/s*_e*.csv 2>/dev/null | wc -l)
-[ "${NRANK}" -gt 0 ] || { echo "MISSING: no per-window rankings in ${OUTROOT}/${PREVAL_SPECIES}/run${TAG}/rankings (run the local rank stage and upload them)"; exit 1; }
-echo "per-window rankings found: ${NRANK}"
+# CHANGED 2026-12-14: per-window rankings are required only when the ladder is per window; PREVAL_RANKPERWINDOW=0 (one global ladder, featureTable.csv, checked above) needs none
+if [ "${PREVAL_RANKPERWINDOW:-1}" = "0" ]; then
+  echo "global ladder (PREVAL_RANKPERWINDOW=0): no per-window rankings needed"
+else
+  NRANK=$(ls "${OUTROOT}/${PREVAL_SPECIES}/run${TAG}/rankings"/s*_e*.csv 2>/dev/null | wc -l)
+  [ "${NRANK}" -gt 0 ] || { echo "MISSING: no per-window rankings in ${OUTROOT}/${PREVAL_SPECIES}/run${TAG}/rankings (run the local rank stage and upload them)"; exit 1; }
+  echo "per-window rankings found: ${NRANK}"
+fi
+# CHANGED 2026-12-14: the refit arm needs the finished models of the base run (PREVAL_BASETAG, default the main run)
+case "${PREVAL_PLANREGIMES:-}" in *Refit*)
+  BASE="${OUTROOT}/${PREVAL_SPECIES}/run${PREVAL_BASETAG:+_${PREVAL_BASETAG}}"
+  NEED=$(( $(wc -l < "${BASE}/experimentPlan.csv") - 1 )); HAVE=$(ls "${BASE}/testedModels"/*_finalDT.csv 2>/dev/null | wc -l)
+  [ "${HAVE}" -ge "${NEED}" ] || { echo "BASE RUN NOT FINISHED: ${HAVE} of ${NEED} models in ${BASE}/testedModels; submit the refit arm after the main arm"; exit 1; } ;;
+esac
 mkdir -p "/work/${USER}/preval/logs"
 PART=(); if [ -n "${EVE_PARTITION:-}" ]; then PART=(--partition="${EVE_PARTITION}"); fi
 
